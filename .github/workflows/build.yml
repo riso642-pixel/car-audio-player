@@ -21,7 +21,11 @@ jobs:
 
       - name: Prepare Gradle Wrapper
         run: |
-          gradle wrapper --gradle-version 7.6.4 --no-daemon
+          mkdir -p /tmp/gw-init
+          cd /tmp/gw-init
+          gradle wrapper --gradle-version 8.2.1 --no-daemon
+          cp -r gradlew gradle "$GITHUB_WORKSPACE/"
+          cd "$GITHUB_WORKSPACE"
           chmod +x gradlew
 
       - name: Build Debug APK
