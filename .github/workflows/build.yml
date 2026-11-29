@@ -19,12 +19,18 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install Gradle 8.2.1 and create wrapper
+      - name: Create Gradle Wrapper 8.2.1
         run: |
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.2.1-bin.zip -o /tmp/gradle.zip
-          unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
-          /tmp/gradle-dist/gradle-8.2.1/bin/gradle wrapper --gradle-version 8.2.1 --no-daemon -p /tmp/gradle-dist/gradle-8.2.1
-          cp -r /tmp/gradle-dist/gradle-8.2.1/gradlew /tmp/gradle-dist/gradle-8.2.1/gradle .
+          mkdir -p gradle/wrapper
+          curl -fsSL https://raw.githubusercontent.com/gradle/gradle/v8.2.1/gradle/wrapper/gradle-wrapper.jar -o gradle/wrapper/gradle-wrapper.jar
+          curl -fsSL https://raw.githubusercontent.com/gradle/gradle/v8.2.1/gradlew -o gradlew
+          cat << 'EOF' > gradle/wrapper/gradle-wrapper.properties
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.2.1-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
           chmod +x gradlew
 
       - name: Build Debug APK
