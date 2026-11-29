@@ -130,7 +130,7 @@ class MusicService : Service() {
 
         if (folder.exists() && folder.isDirectory) {
             val supported = listOf("mp3", "m4a", "aac", "flac", "wav", "ogg")
-            folder.walkTopDown().forEach { file ->
+            folder.walkTopDown().maxDepth(4).forEach { file ->
                 if (file.isFile && file.extension.lowercase() in supported) {
                     playlist.add(file)
                 }
@@ -219,21 +219,26 @@ class MusicService : Service() {
     }
 
     private fun startCrossfadeToNext() {
-        playNext(useCrossfade = true)
+        val nextIdx = pickNextIndex()
+        if (nextIdx != -1) {
+            playSongAt(nextIdx, useCrossfade = true)
+        }
+    }
+
+    private fun pickNextIndex(): Int {
+        if (playlist.isEmpty()) return -1
+        if (playlist.size == 1) return 0
+        if (!isShuffle) return (currentIndex + 1) % playlist.size
+        var candidate = Random.nextInt(playlist.size - 1)
+        if (candidate >= currentIndex) candidate++
+        return candidate
     }
 
     fun playNext(useCrossfade: Boolean = false) {
-        if (playlist.isEmpty()) return
-        val nextIndex = if (isShuffle && playlist.size > 1) {
-            var rnd: Int
-            do {
-                rnd = Random.nextInt(playlist.size)
-            } while (rnd == currentIndex)
-            rnd
-        } else {
-            (currentIndex + 1) % playlist.size
+        val nextIndex = pickNextIndex()
+        if (nextIndex != -1) {
+            playSongAt(nextIndex, useCrossfade)
         }
-        playSongAt(nextIndex, useCrossfade)
     }
 
     fun playPrevious() {
