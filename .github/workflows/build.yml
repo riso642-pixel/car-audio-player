@@ -34,6 +34,8 @@ jobs:
           chmod +x gradlew
 
       - name: Build Debug APK
+        env:
+          JAVA_TOOL_OPTIONS: "-Xmx2048m -Xss8m"
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact
