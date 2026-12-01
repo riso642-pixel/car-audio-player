@@ -4,6 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.os.*
@@ -13,6 +15,8 @@ import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.media.session.MediaButtonReceiver
 import java.io.File
+import java.nio.ByteBuffer
+import kotlin.math.abs
 import kotlin.random.Random
 
 class MusicService : Service() {
@@ -27,6 +31,8 @@ class MusicService : Service() {
         const val ACTION_BT_CONNECTED = "ACTION_BT_CONNECTED"
         const val ACTION_UPDATE_UI = "ACTION_UPDATE_UI"
         const val CROSSFADE_DURATION_MS = 5000
+        const val BT_CONNECT_DELAY_MS = 10_000L
+        const val ATTENUATED_VOLUME = 0.72f
     }
 
     inner class LocalBinder : Binder() {
@@ -39,6 +45,7 @@ class MusicService : Service() {
 
     private var activePlayer: MediaPlayer? = null
     private var fadingOutPlayer: MediaPlayer? = null
+    private var activeTargetVolume = 1.0f
 
     private val playlist = mutableListOf<File>()
     private val history = mutableListOf<Int>()
@@ -47,7 +54,21 @@ class MusicService : Service() {
     var currentFolderPath = "/storage/emulated/0/Music"
 
     private var isCrossfading = false
+    private var fadeRunnable: Runnable? = null
     private val handler = Handler(Looper.getMainLooper())
+
+    private val btConnectRunnable = Runnable {
+        isShuffle = true
+        savePrefs()
+        if (playlist.isEmpty()) loadSongsFromFolder(File(currentFolderPath))
+        if (activePlayer?.isPlaying != true) {
+            if (currentIndex == -1 && playlist.isNotEmpty()) {
+                playSongAt(Random.nextInt(playlist.size), useCrossfade = false)
+            } else {
+                resumeOrStart()
+            }
+        }
+    }
 
     private val progressRunnable = object : Runnable {
         override fun run() {
@@ -106,16 +127,8 @@ class MusicService : Service() {
             ACTION_PREV -> playPrevious()
             ACTION_PAUSE -> pausePlayback()
             ACTION_BT_CONNECTED -> {
-                isShuffle = true
-                savePrefs()
-                if (playlist.isEmpty()) loadSongsFromFolder(File(currentFolderPath))
-                if (activePlayer?.isPlaying != true) {
-                    if (currentIndex == -1 && playlist.isNotEmpty()) {
-                        playSongAt(Random.nextInt(playlist.size), useCrossfade = false)
-                    } else {
-                        resumeOrStart()
-                    }
-                }
+                handler.removeCallbacks(btConnectRunnable)
+                handler.postDelayed(btConnectRunnable, BT_CONNECT_DELAY_MS)
             }
         }
         return START_STICKY
@@ -140,14 +153,72 @@ class MusicService : Service() {
         sendUiUpdate()
     }
 
+    private fun computeTrackVolume(file: File): Float {
+        var bitrate = 0
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull()?.let {
+                bitrate = it
+            }
+        } catch (_: Exception) {
+        } finally {
+            retriever.release()
+        }
+
+        var peakRatio = 0.0
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    extractor.selectTrack(i)
+                    val buffer = ByteBuffer.allocate(64 * 1024)
+                    var samplesRead = 0
+                    var sumNorm = 0.0
+                    while (samplesRead < 25) {
+                        buffer.clear()
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size <= 0) break
+                        var localMax = 0
+                        for (bIndex in 0 until size) {
+                            val v = abs(buffer.get(bIndex).toInt())
+                            if (v > localMax) localMax = v
+                        }
+                        sumNorm += (localMax / 128.0)
+                        samplesRead++
+                        if (!extractor.advance()) break
+                    }
+                    if (samplesRead > 0) {
+                        peakRatio = sumNorm / samplesRead
+                    }
+                    break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            extractor.release()
+        }
+
+        val isLoud = (peakRatio > 0.88 && bitrate >= 192_000) || peakRatio > 0.96
+        return if (isLoud) ATTENUATED_VOLUME else 1.0f
+    }
+
     fun playSongAt(index: Int, useCrossfade: Boolean) {
         if (playlist.isEmpty() || index !in playlist.indices) return
+
+        handler.removeCallbacks(btConnectRunnable)
+        fadeRunnable?.let { handler.removeCallbacks(it) }
+        fadeRunnable = null
 
         if (currentIndex != -1 && currentIndex != index) {
             history.add(currentIndex)
         }
         currentIndex = index
         val file = playlist[currentIndex]
+        val targetVolume = computeTrackVolume(file)
 
         val newPlayer = MediaPlayer().apply {
             setAudioAttributes(
@@ -169,18 +240,21 @@ class MusicService : Service() {
             isCrossfading = true
             fadingOutPlayer?.release()
             fadingOutPlayer = activePlayer
+            val oldStartVolume = activeTargetVolume
             activePlayer = newPlayer
+            activeTargetVolume = targetVolume
 
             newPlayer.setVolume(0f, 0f)
             newPlayer.start()
-            runCrossfadeAnimation(fadingOutPlayer!!, newPlayer)
+            runCrossfadeAnimation(fadingOutPlayer!!, oldStartVolume, newPlayer, targetVolume)
         } else {
             fadingOutPlayer?.release()
             fadingOutPlayer = null
             activePlayer?.release()
             activePlayer = newPlayer
+            activeTargetVolume = targetVolume
             isCrossfading = false
-            newPlayer.setVolume(1f, 1f)
+            newPlayer.setVolume(targetVolume, targetVolume)
             newPlayer.start()
         }
 
@@ -189,18 +263,25 @@ class MusicService : Service() {
         sendUiUpdate()
     }
 
-    private fun runCrossfadeAnimation(oldP: MediaPlayer, newP: MediaPlayer) {
+    private fun runCrossfadeAnimation(
+        oldP: MediaPlayer,
+        oldMaxVolume: Float,
+        newP: MediaPlayer,
+        newMaxVolume: Float
+    ) {
         val steps = 50
         val stepInterval = CROSSFADE_DURATION_MS / steps.toLong()
         var currentStep = 0
 
-        val fadeRunnable = object : Runnable {
+        val runnable = object : Runnable {
             override fun run() {
                 currentStep++
                 val ratio = currentStep.toFloat() / steps.toFloat()
                 try {
-                    newP.setVolume(ratio, ratio)
-                    oldP.setVolume(1f - ratio, 1f - ratio)
+                    val newVol = newMaxVolume * ratio
+                    val oldVol = oldMaxVolume * (1f - ratio)
+                    newP.setVolume(newVol, newVol)
+                    oldP.setVolume(oldVol, oldVol)
                 } catch (_: Exception) {}
 
                 if (currentStep < steps) {
@@ -212,10 +293,12 @@ class MusicService : Service() {
                     } catch (_: Exception) {}
                     fadingOutPlayer = null
                     isCrossfading = false
+                    fadeRunnable = null
                 }
             }
         }
-        handler.post(fadeRunnable)
+        fadeRunnable = runnable
+        handler.post(runnable)
     }
 
     private fun startCrossfadeToNext() {
@@ -266,7 +349,9 @@ class MusicService : Service() {
     }
 
     fun resumeOrStart() {
+        handler.removeCallbacks(btConnectRunnable)
         if (activePlayer != null) {
+            activePlayer?.setVolume(activeTargetVolume, activeTargetVolume)
             activePlayer?.start()
             updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
             sendUiUpdate()
@@ -277,6 +362,7 @@ class MusicService : Service() {
     }
 
     fun pausePlayback() {
+        handler.removeCallbacks(btConnectRunnable)
         activePlayer?.pause()
         fadingOutPlayer?.pause()
         updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
@@ -417,6 +503,8 @@ class MusicService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(progressRunnable)
+        handler.removeCallbacks(btConnectRunnable)
+        fadeRunnable?.let { handler.removeCallbacks(it) }
         activePlayer?.release()
         fadingOutPlayer?.release()
         mediaSession.release()
