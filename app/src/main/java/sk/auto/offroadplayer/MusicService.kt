@@ -4,6 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -32,6 +34,7 @@ class MusicService : Service() {
         const val ACTION_UPDATE_UI = "ACTION_UPDATE_UI"
         const val CROSSFADE_DURATION_MS = 5000
         const val BT_CONNECT_DELAY_MS = 10_000L
+        const val BT_RETRY_DELAY_MS = 1_500L
         const val ATTENUATED_VOLUME = 0.72f
     }
 
@@ -41,6 +44,9 @@ class MusicService : Service() {
 
     private val binder = LocalBinder()
     private lateinit var mediaSession: MediaSessionCompat
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var activePlayer: MediaPlayer? = null
@@ -57,6 +63,40 @@ class MusicService : Service() {
     private var fadeRunnable: Runnable? = null
     private val handler = Handler(Looper.getMainLooper())
 
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                pausePlayback()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
+                activePlayer?.pause()
+                fadingOutPlayer?.pause()
+                updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
+                sendUiUpdate()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                try {
+                    val duckVol = activeTargetVolume * 0.25f
+                    activePlayer?.setVolume(duckVol, duckVol)
+                } catch (_: Exception) {}
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                try {
+                    activePlayer?.setVolume(activeTargetVolume, activeTargetVolume)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private val btRetryRunnable = Runnable {
+        if (activePlayer != null && activePlayer?.isPlaying != true) {
+            resumeOrStart()
+        }
+    }
+
     private val btConnectRunnable = Runnable {
         isShuffle = true
         savePrefs()
@@ -68,6 +108,8 @@ class MusicService : Service() {
                 resumeOrStart()
             }
         }
+        handler.removeCallbacks(btRetryRunnable)
+        handler.postDelayed(btRetryRunnable, BT_RETRY_DELAY_MS)
     }
 
     private val progressRunnable = object : Runnable {
@@ -90,6 +132,7 @@ class MusicService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
         initMediaSession()
 
@@ -104,6 +147,48 @@ class MusicService : Service() {
         loadSongsFromFolder(File(currentFolderPath))
         startForeground(NOTIFICATION_ID, buildNotification("Pripravený", "Car Audio Player"))
         handler.post(progressRunnable)
+    }
+
+    private fun requestAudioFocusIfNeeded(): Boolean {
+        val am = audioManager ?: return true
+        if (hasAudioFocus) return true
+
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, handler)
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+
+        hasAudioFocus = granted
+        return granted
+    }
+
+    private fun abandonAudioFocusIfNeeded() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Exception) {}
+        hasAudioFocus = false
     }
 
     private fun initMediaSession() {
@@ -128,6 +213,7 @@ class MusicService : Service() {
             ACTION_PAUSE -> pausePlayback()
             ACTION_BT_CONNECTED -> {
                 handler.removeCallbacks(btConnectRunnable)
+                handler.removeCallbacks(btRetryRunnable)
                 handler.postDelayed(btConnectRunnable, BT_CONNECT_DELAY_MS)
             }
         }
@@ -210,8 +296,11 @@ class MusicService : Service() {
         if (playlist.isEmpty() || index !in playlist.indices) return
 
         handler.removeCallbacks(btConnectRunnable)
+        handler.removeCallbacks(btRetryRunnable)
         fadeRunnable?.let { handler.removeCallbacks(it) }
         fadeRunnable = null
+
+        requestAudioFocusIfNeeded()
 
         if (currentIndex != -1 && currentIndex != index) {
             history.add(currentIndex)
@@ -350,6 +439,9 @@ class MusicService : Service() {
 
     fun resumeOrStart() {
         handler.removeCallbacks(btConnectRunnable)
+        handler.removeCallbacks(btRetryRunnable)
+        requestAudioFocusIfNeeded()
+
         if (activePlayer != null) {
             activePlayer?.setVolume(activeTargetVolume, activeTargetVolume)
             activePlayer?.start()
@@ -363,8 +455,10 @@ class MusicService : Service() {
 
     fun pausePlayback() {
         handler.removeCallbacks(btConnectRunnable)
+        handler.removeCallbacks(btRetryRunnable)
         activePlayer?.pause()
         fadingOutPlayer?.pause()
+        abandonAudioFocusIfNeeded()
         updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
         sendUiUpdate()
     }
@@ -504,7 +598,9 @@ class MusicService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(progressRunnable)
         handler.removeCallbacks(btConnectRunnable)
+        handler.removeCallbacks(btRetryRunnable)
         fadeRunnable?.let { handler.removeCallbacks(it) }
+        abandonAudioFocusIfNeeded()
         activePlayer?.release()
         fadingOutPlayer?.release()
         mediaSession.release()
