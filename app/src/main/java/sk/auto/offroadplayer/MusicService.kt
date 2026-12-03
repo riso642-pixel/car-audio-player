@@ -14,6 +14,7 @@ import android.os.*
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.media.session.MediaButtonReceiver
 import java.io.File
@@ -95,10 +96,22 @@ class MusicService : Service() {
         }
     }
 
+    private fun dispatchMediaPlayKey() {
+        try {
+            val am = audioManager ?: return
+            val now = SystemClock.uptimeMillis()
+            val downEvent = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+            val upEvent = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+            am.dispatchMediaKeyEvent(downEvent)
+            am.dispatchMediaKeyEvent(upEvent)
+        } catch (_: Exception) {}
+    }
+
     private val btRetryRunnable = Runnable {
         if (activePlayer != null && activePlayer?.isPlaying != true) {
             ignoreTransientFocusUntilMs = SystemClock.elapsedRealtime() + BT_FOCUS_GRACE_MS
             resumeOrStart()
+            dispatchMediaPlayKey()
         }
     }
 
@@ -114,6 +127,7 @@ class MusicService : Service() {
                 resumeOrStart()
             }
         }
+        dispatchMediaPlayKey()
         handler.removeCallbacks(btRetryRunnable)
         handler.postDelayed(btRetryRunnable, BT_RETRY_DELAY_MS)
     }
