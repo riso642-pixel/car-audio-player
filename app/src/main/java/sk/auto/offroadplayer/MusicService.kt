@@ -33,8 +33,9 @@ class MusicService : Service() {
         const val ACTION_BT_CONNECTED = "ACTION_BT_CONNECTED"
         const val ACTION_UPDATE_UI = "ACTION_UPDATE_UI"
         const val CROSSFADE_DURATION_MS = 5000
-        const val BT_CONNECT_DELAY_MS = 10_000L
-        const val BT_RETRY_DELAY_MS = 1_500L
+        const val BT_CONNECT_DELAY_MS = 13_000L
+        const val BT_RETRY_DELAY_MS = 2_000L
+        const val BT_FOCUS_GRACE_MS = 2_000L
         const val ATTENUATED_VOLUME = 0.72f
     }
 
@@ -61,15 +62,18 @@ class MusicService : Service() {
 
     private var isCrossfading = false
     private var fadeRunnable: Runnable? = null
+    private var ignoreTransientFocusUntilMs = 0L
     private val handler = Handler(Looper.getMainLooper())
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
+                if (SystemClock.elapsedRealtime() < ignoreTransientFocusUntilMs) return@OnAudioFocusChangeListener
                 hasAudioFocus = false
                 pausePlayback()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (SystemClock.elapsedRealtime() < ignoreTransientFocusUntilMs) return@OnAudioFocusChangeListener
                 hasAudioFocus = false
                 activePlayer?.pause()
                 fadingOutPlayer?.pause()
@@ -93,6 +97,7 @@ class MusicService : Service() {
 
     private val btRetryRunnable = Runnable {
         if (activePlayer != null && activePlayer?.isPlaying != true) {
+            ignoreTransientFocusUntilMs = SystemClock.elapsedRealtime() + BT_FOCUS_GRACE_MS
             resumeOrStart()
         }
     }
@@ -100,6 +105,7 @@ class MusicService : Service() {
     private val btConnectRunnable = Runnable {
         isShuffle = true
         savePrefs()
+        ignoreTransientFocusUntilMs = SystemClock.elapsedRealtime() + BT_FOCUS_GRACE_MS
         if (playlist.isEmpty()) loadSongsFromFolder(File(currentFolderPath))
         if (activePlayer?.isPlaying != true) {
             if (currentIndex == -1 && playlist.isNotEmpty()) {
@@ -445,6 +451,7 @@ class MusicService : Service() {
         if (activePlayer != null) {
             activePlayer?.setVolume(activeTargetVolume, activeTargetVolume)
             activePlayer?.start()
+            updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
             updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
             sendUiUpdate()
         } else if (playlist.isNotEmpty()) {
@@ -454,6 +461,7 @@ class MusicService : Service() {
     }
 
     fun pausePlayback() {
+        ignoreTransientFocusUntilMs = 0L
         handler.removeCallbacks(btConnectRunnable)
         handler.removeCallbacks(btRetryRunnable)
         activePlayer?.pause()
